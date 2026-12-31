@@ -16,12 +16,43 @@ import tempfile
 import time
 import uuid
 
+VERSION = '2.0.0'
 DEFAULT = Path.home() / '.config' / 'ascend-npu-lease' / 'config.json'
 SSH = ['ssh', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes',
        '-oConnectTimeout=7', '-oClearAllForwardings=yes', '-oForwardAgent=no',
        '-oControlMaster=no', '-oControlPath=none']
-ROLES = ('agent1', 'agent2', 'agent3', 'agent4')
+LEGACY = {'agent1': 'train-32p', 'agent2': 'train-16p',
+          'agent3': 'infer-8p', 'agent4': 'infer-16p'}
+SHAPES = {'train-32p': [16, 16], 'train-16p': [16], 'infer-8p': [8], 'infer-16p': [8, 8]}
+RESERVED = {'admin', 'root', 'npulease', 'system', 'anonymous'}
 POLL, RENEW = 15, 30
+
+
+def agent_name(value):
+    if (not isinstance(value, str) or not re.fullmatch('[a-z][a-z0-9_-]{0,31}', value)
+            or value in RESERVED):
+        raise ValueError('Expected a non-reserved agent ID matching [a-z][a-z0-9_-]{0,31}')
+    return value
+
+
+def task_for(agent, requested):
+    task = requested if requested is not None else LEGACY.get(agent)
+    if task not in SHAPES:
+        raise ValueError('Select --task from ' + ', '.join(SHAPES))
+    return task
+
+
+def placement(cfg, args):
+    requested = getattr(args, 'task', None)
+    task = task_for(cfg['role'], requested)
+    if args.os != 'auto' and len(SHAPES[task]) != 1:
+        raise ValueError('Only single-OS tasks can specify --os')
+    if args.half != 'auto' and SHAPES[task][0] != 8:
+        raise ValueError('Only tasks using eight cards per OS can specify --half')
+    options = dict(os=args.os, half=args.half, exclusive=args.exclusive)
+    if requested is not None:
+        options['task'] = task
+    return options
 
 
 def site_path(config):
@@ -77,8 +108,9 @@ def check_alias(alias):
 
 def check_settings(cfg, site):
     check_alias(cfg['alias'])
-    if cfg['cluster'] != site['cluster'] or cfg['role'] not in ROLES:
-        raise ValueError('Invalid cluster or role')
+    agent_name(cfg['role'])
+    if cfg['cluster'] != site['cluster']:
+        raise ValueError('Invalid cluster')
     if 'queue_user' in cfg or 'identity' in cfg:
         if (not re.fullmatch('[a-zA-Z_][a-zA-Z0-9_.-]{0,63}', cfg['queue_user'])
                 or not Path(cfg['identity']).is_absolute() or '%' in cfg['identity']):
@@ -87,7 +119,8 @@ def check_settings(cfg, site):
 
 
 def key_path(a):
-    return (a.pubkey or Path.home()/'.ssh'/('npu-queue-%s.pub' % a.role)).expanduser().absolute()
+    agent = agent_name(a.role)
+    return (a.pubkey or Path.home()/'.ssh'/('npu-queue-%s.pub' % agent)).expanduser().absolute()
 
 
 def create_pair(pub):
@@ -114,7 +147,7 @@ def create_pair(pub):
 def read_public_key(path):
     path = path.expanduser()
     if path.suffix != '.pub' or path.is_symlink() or not path.is_file():
-        raise ValueError('Choose a regular Ed25519 .pub file for this role.')
+        raise ValueError('Choose a regular Ed25519 .pub file for this agent.')
     with path.open('rb') as f:
         raw = f.read(8193)
     m = re.fullmatch(rb'[ \t]*ssh-ed25519[ \t]+([A-Za-z0-9+/]{68})(?:[ \t][^\r\n\x00]*)?(?:\r?\n)?', raw)
@@ -139,13 +172,13 @@ def enroll(a, site):
     try:
         response = subprocess.run(cmd, input=wire, capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
-        raise ConnectionError('Registration timed out. Repeat with the same role and key.') from None
+        raise ConnectionError('Registration timed out. Repeat with the same agent and key.') from None
     try:
         result = json.loads(response.stdout)
     except (ValueError, RecursionError):
         raise ConnectionError('No valid receipt. Check OS1 work access, enrollment path and trusted host key.') from None
     if isinstance(result, dict) and 'error' in result:
-        raise ValueError('Registration declined. Verify your role and key with the coordinator.')
+        raise ValueError('Registration declined. Verify your agent ID and key with the coordinator.')
     if (response.returncode or type(result) is not dict
             or set(result) != {'v', 'cluster', 'role', 'id', 'fingerprint', 'state'}
             or type(result['v']) is not int or result['v'] != 1
@@ -153,18 +186,23 @@ def enroll(a, site):
             or result['fingerprint'] != fingerprint or type(result['id']) is not str
             or not re.fullmatch('[0-9a-f]{16}', result['id'])
             or result['state'] not in ('pending', 'approved', 'rejected')):
-        raise ValueError('Invalid registration receipt. Verify the endpoint and role.')
+        raise ValueError('Invalid registration receipt. Verify the endpoint and agent.')
     return result
 
 
 def rpc(cfg, op, **fields):
-    body = dict(v=1, cluster=cfg['cluster'], expect_role=cfg['role'], op=op, **fields)
+    # An explicit task stays on v2 even for a legacy identity, including the
+    # heartbeat and final release. Never retry a rejected v2 request as v1.
+    agent = agent_name(cfg['role'])
+    task = fields.get('task', cfg.get('run_task'))
+    version = 2 if agent not in LEGACY or task is not None else 1
+    body = dict(v=version, cluster=cfg['cluster'], expect_role=agent, op=op, **fields)
     wire = (json.dumps(body, separators=(',', ':')) + '\n').encode()
     cmd = SSH + ['-oHostName='+cfg['hosts'][0]]
     if 'queue_user' in cfg:
         cmd += ['-oIdentitiesOnly=yes', '-l', cfg['queue_user'], '-i', cfg['identity']]
     try:
-        response = subprocess.run(cmd + [cfg['alias'],'npu-lease-v1'], input=wire,
+        response = subprocess.run(cmd + [cfg['alias'],'npu-lease-v%d' % version], input=wire,
                                   capture_output=True, timeout=55)
     except subprocess.TimeoutExpired:
         raise ConnectionError('Queue request timed out. Check the same job ID.') from None
@@ -174,9 +212,24 @@ def rpc(cfg, op, **fields):
         raise ConnectionError('No valid response. Check SSH alias, host key, forced command and queue.') from None
     if isinstance(result, dict) and 'error' in result:
         raise ValueError('Queue rejected the request: %s' % str(result['error'])[:180])
-    if (response.returncode or not isinstance(result,dict) or result.get('v') != 1
+    if (response.returncode or not isinstance(result,dict)
+            or type(result.get('v')) is not int or result.get('v') != version
             or result.get('cluster') != cfg['cluster'] or result.get('role') != cfg['role']):
-        raise ValueError('Endpoint or role verification failed')
+        raise ValueError('Endpoint or agent verification failed')
+    if version == 2:
+        allowed = result.get('allowed_tasks')
+        if (not isinstance(allowed, list) or not allowed or any(t not in SHAPES for t in allowed)
+                or len(set(allowed)) != len(allowed)):
+            raise ValueError('Invalid task permissions')
+        if op in ('plan', 'poll') and task not in allowed:
+            raise ValueError('Task was not approved for this agent')
+        if op == 'plan' and result.get('task') != task:
+            raise ValueError('Plan does not match the requested task')
+        if op in ('get', 'cancel', 'renew', 'finish', 'uncertain'):
+            ticket = result['ticket']
+            if (ticket['role'] != agent or ticket['job'] != fields['job']
+                    or ticket.get('task') not in SHAPES or (task and ticket['task'] != task)):
+                raise ValueError('Unexpected ticket identity or task')
     return result
 
 
@@ -185,8 +238,10 @@ def connect(config_path, data, site):
     compatible(config_path, data)
     info = rpc(cfg, 'status')
     save_config(config_path, data)
-    print(json.dumps(dict(config=str(config_path), role=info['role'], cluster=info['cluster'],
-                          state='connected')), flush=True)
+    receipt = dict(config=str(config_path), role=info['role'], cluster=info['cluster'], state='connected')
+    if 'allowed_tasks' in info:
+        receipt['allowed_tasks'] = info['allowed_tasks']
+    print(json.dumps(receipt), flush=True)
 
 
 def onboard(a, site):
@@ -234,14 +289,15 @@ def announce(data):
 def environment(role, job, ticket, hosts):
     assignment = ticket['allocation']
     order = [h for h in hosts if h in assignment]
-    expected = {'agent1': [16,16], 'agent2': [16], 'agent3': [8], 'agent4': [8,8]}[role]
+    task = task_for(role, ticket.get('task'))
+    expected = SHAPES[task]
     if (any(type(i) is not int for ids in assignment.values() for i in ids)
             or len(order) != len(assignment) or [len(assignment[h]) for h in order] != expected
             or any(x not in [list(range(8)), list(range(8,16)), list(range(16))]
                    for x in assignment.values())):
         raise ValueError('Invalid card allocation')
     first = 2 * hosts.index(order[0]) + assignment[order[0]][0] // 8
-    env = dict(LEASE_JOB=job, LEASE_ROLE=role, LEASE_MASTER_HOST=order[0],
+    env = dict(LEASE_JOB=job, LEASE_ROLE=role, LEASE_AGENT=role, LEASE_TASK=task, LEASE_MASTER_HOST=order[0],
                LEASE_MASTER_PORT=str(29600+first), LEASE_TICKET=str(ticket['seq']))
     for i, h in enumerate(hosts, 1):
         env['LEASE_OS%d_HOST' % i] = h
@@ -251,6 +307,10 @@ def environment(role, job, ticket, hosts):
 
 def verify_grant(cfg, a, t):
     # Reject even a valid-size allocation when it violates the requested placement.
+    requested = getattr(a, 'task', None)
+    expected_task = task_for(cfg['role'], requested)
+    if t.get('task', None if requested else expected_task) != expected_task:
+        raise ValueError('Ticket does not match the requested task')
     if (t['role'] != cfg['role'] or t['job'] != a.job
             or t['exclusive'] is not a.exclusive or t['host'] != a.os or t['half'] != a.half):
         raise ValueError('Ticket does not match the requested job or placement')
@@ -299,13 +359,14 @@ def supervise(cfg, job, command, lease, key):
 def run(cfg, a, command):
     if not command:
         raise ValueError('run requires -- followed by a foreground launcher and its arguments')
+    options = placement(cfg, a)
+    cfg = dict(cfg, run_task=options.get('task'))
     key = dict(job=a.job, token=secrets.token_hex(32))
     previous = None
     # Never retry begin on an ambiguous network result or run two launchers.
     while True:
         try:
-            t = rpc(cfg, 'poll', **key, os=a.os, half=a.half,
-                    wait_min=a.wait_min, exclusive=a.exclusive)['ticket']
+            t = rpc(cfg, 'poll', **key, wait_min=a.wait_min, **options)['ticket']
         except ConnectionError as e:
             announce({'job': a.job, 'warning': str(e)})
             raise
@@ -339,15 +400,17 @@ def run(cfg, a, command):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--config', type=Path, default=DEFAULT)
+    p.add_argument('--version', action='version', version='ascend-npu-lease ' + VERSION)
+    p.add_argument('--config', type=Path, default=DEFAULT, help='profile for one agent on one cluster')
     sub = p.add_subparsers(dest='op', required=True)
     site_arg = sub.add_parser('setup', help='write a local site profile, no network access')
     for name in ('os1', 'os2', 'cluster', 'enroll-path'):
         site_arg.add_argument('--'+name, required=True)
     for op in ('enroll','onboard'):
         e = sub.add_parser(op, help='submit or check a key' if op=='enroll' else 'enroll, wait for approval and configure')
-        e.add_argument('--role', choices=ROLES, required=True)
-        e.add_argument('--pubkey', type=Path, help='default: ~/.ssh/npu-queue-ROLE.pub')
+        e.add_argument('--agent', '--role', dest='role', type=agent_name, metavar='ID', required=True,
+                       help='unique agent ID, matching [a-z][a-z0-9_-]{0,31}')
+        e.add_argument('--pubkey', type=Path, help='default: ~/.ssh/npu-queue-ID.pub')
         if op == 'onboard':
             e.add_argument('--via', required=True, help='OS1 work SSH alias')
             e.add_argument('--queue-user', required=True, help='restricted queue account')
@@ -359,13 +422,14 @@ def main():
             where.add_argument('--local', action='store_true', help='run directly on OS1')
     c = sub.add_parser('configure', help='verify an existing queue SSH alias and save')
     c.add_argument('--alias', required=True)
-    c.add_argument('--role', choices=ROLES, required=True)
+    c.add_argument('--agent', '--role', dest='role', type=agent_name, metavar='ID', required=True)
     c.add_argument('--cluster', help='additional check against site UUID')
-    sub.add_parser('status').add_argument('--live', action='store_true')
+    sub.add_parser('status', help='check identity, allowed tasks and queue').add_argument('--live', action='store_true')
     for op in ('get','cancel'):
         sub.add_parser(op).add_argument('job')
     for op in ('plan', 'run'):
         r = sub.add_parser(op, help='preview only' if op == 'plan' else 'run JOB [options] -- launcher [args]')
+        r.add_argument('--task', choices=tuple(SHAPES), help='required unless using an agent1–4 default')
         r.add_argument('--os', choices=('auto', 'os1', 'os2'), default='auto')
         r.add_argument('--half', choices=('auto', 'low', 'high'), default='auto')
         r.add_argument('--exclusive', action='store_true')
@@ -401,9 +465,11 @@ def main():
     cfg = check_settings(read_json(a.config), site)
     if a.op == 'run':
         return run(cfg, a, argv[sep+1:])
-    args = vars(a).copy()
-    del args['config']
-    print(json.dumps(rpc(cfg, **args), indent=2, ensure_ascii=False))
+    if a.op == 'plan':
+        args = dict(live=a.live, **placement(cfg, a))
+    else:
+        args = {k:v for k,v in vars(a).items() if k not in ('config', 'op')}
+    print(json.dumps(rpc(cfg, a.op, **args), indent=2, ensure_ascii=False))
     return 0
 
 

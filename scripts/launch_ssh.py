@@ -14,8 +14,10 @@ LOW = ','.join(map(str, range(8)))
 HIGH = ','.join(map(str, range(8, 16)))
 ALL = LOW + ',' + HIGH
 SIZES = {LOW: 8, HIGH: 8, ALL: 16, '': 0}
-SHAPES = {'agent1': ((16, 16),), 'agent2': ((16, 0), (0, 16)),
-          'agent3': ((8, 0), (0, 8)), 'agent4': ((8, 8),)}
+LEGACY = {'agent1': 'train-32p', 'agent2': 'train-16p',
+          'agent3': 'infer-8p', 'agent4': 'infer-16p'}
+SHAPES = {'train-32p': ((16, 16),), 'train-16p': ((16, 0), (0, 16)),
+          'infer-8p': ((8, 0), (0, 8)), 'infer-16p': ((8, 8),)}
 
 
 def validate(env):
@@ -28,8 +30,15 @@ def validate(env):
 
     devices = (env['LEASE_OS1_DEVICES'], env['LEASE_OS2_DEVICES'])
     shape = tuple(SIZES.get(ids, -1) for ids in devices)
-    if shape not in SHAPES.get(env['LEASE_ROLE'], ()):
-        raise ValueError('Device assignment does not match the role')
+    agent = env['LEASE_ROLE']
+    if (not re.fullmatch('[a-z][a-z0-9_-]{0,31}', agent)
+            or agent in {'admin', 'root', 'npulease', 'system', 'anonymous'}
+            or env.get('LEASE_AGENT', agent) != agent
+            or ('LEASE_AGENT' in env) != ('LEASE_TASK' in env)):
+        raise ValueError('Invalid or inconsistent lease identity')
+    task = env.get('LEASE_TASK', LEGACY.get(agent))
+    if shape not in SHAPES.get(task, ()):
+        raise ValueError('Device assignment does not match the task')
     # A cross-OS controller starts exactly once on OS1 and manages both ranks.
     index = 0 if devices[0] else 1
     if env['LEASE_MASTER_HOST'] != hosts[index]:
@@ -46,7 +55,13 @@ def validate(env):
 
 def build(e, a):
     env = {key: e[key] for key in FIELDS}
+    for key in ('LEASE_AGENT', 'LEASE_TASK'):
+        if key in e:
+            env[key] = e[key]
     index, local = validate(env)
+    env.setdefault('LEASE_AGENT', env['LEASE_ROLE'])
+    if 'LEASE_TASK' not in env:
+        env['LEASE_TASK'] = LEGACY[env['LEASE_ROLE']]
     alias = (a.os1, a.os2)[index]
     if not alias or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,120}', alias):
         raise ValueError('Set a workload SSH alias for the assigned OS')

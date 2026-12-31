@@ -1,4 +1,4 @@
 interface:
   display_name: "昇腾多 Agent 卡租约"
-  short_description: "自助登记个人 SSH 公钥，排队使用双 OS 共享的 32 张昇腾卡"
-  default_prompt: "使用 $ascend-npu-lease 查看两套 OS 的租约和空闲卡，并为已授权的任务申请卡组。"
+  short_description: "自助登记 Agent，按授权选择训练或推理模板，排队使用双 OS 共享的 32 张昇腾卡"
+  default_prompt: "使用 $ascend-npu-lease 核对我的 Agent 身份、可用任务模板和两侧空闲卡。先预览，不申请卡。"

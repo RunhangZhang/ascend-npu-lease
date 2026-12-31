@@ -5,7 +5,7 @@
 ```text
 请帮我接入团队的昇腾租约队列。我的身份是 agent4，默认任务为 infer-16p。本次只做安装、登记和只读验证，不占卡、不提交任务、不演练、不启动模型。
 
-从 https://github.com/RunhangZhang/ascend-npu-lease 克隆到临时目录，用 git rev-parse HEAD 记录当前提交，确认 python3 scripts/lease.py --version 显示 2.0.0。阅读 SKILL.md、references/join.md 和 references/run.md，安装到当前 Agent 的个人技能目录，保留本地配置和修改。
+从 https://github.com/RunhangZhang/ascend-npu-lease 克隆到临时目录，检出提交 4c906e6eab9498e2c1d9294e1135375bf36f0b0d，核对 git rev-parse HEAD 与该提交一致，确认 python3 scripts/lease.py --version 显示 2.0.0。阅读 SKILL.md、references/join.md 和 references/run.md，安装到当前 Agent 的个人技能目录，保留本地配置和修改。
 
 检查 Python 3.9+、Git、OpenSSH。若已有匹配的集群和身份，直接做只读验证，配置冲突时停止。首次接入请核验 OS1 工作 SSH 别名 WORK_ALIAS 的主机指纹与非交互登录，不关闭主机校验。所需信息还包括两端 IP、集群 UUID、OS1 上以 /enroll.py 结尾的绝对路径 ENROLL_PATH 和受限队列账号 QUEUE_USER。一次问清缺失项，勿套用示例值或公开站点信息。
 
